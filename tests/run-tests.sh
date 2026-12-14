@@ -15,7 +15,7 @@ guest_main() {
 	$M tmpfs tmpfs /mnt
 	$M sysfs sysfs /sys
 
-	N=0; TOTAL=205; PASS=0; FAIL=0
+	N=0; TOTAL=211; PASS=0; FAIL=0
 	ok()  { N=$((N+1)); PASS=$((PASS+1))
 		printf '%d/%d - %s... \033[1;32mPASSED\033[0m\n' "$N" "$TOTAL" "$1"; }
 	bad() { N=$((N+1)); FAIL=$((FAIL+1))
@@ -1162,6 +1162,52 @@ while True:
 		|| bad "a detached branch shows its path again once a copy is there"
 	$M -u $SY/u2
 	for d in $SY/run/l $SY/run $SY/run2/l $SY/run2 $SY/w2; do $M -u $d; done
+
+	echo "=== 40. RENAME_EXCHANGE on the writable branch ==="
+	X=/mnt/exchange
+	mkdir -p $X/w $X/l $X/u
+	$M tmpfs tmpfs $X/w; $M tmpfs tmpfs $X/l
+	mkdir $X/l/hidden $X/l/merged $X/w/merged
+	echo lower > $X/l/only
+	echo upper > $X/w/hidden
+	$M aufs aufs $X/u "br:$X/w=rw:$X/l=ro" || bad "exchange mount"
+	exchange() {
+		python3 -c 'import ctypes, errno, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+a, b, expected = sys.argv[1:]
+rc = libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), 2)
+got = ctypes.get_errno() if rc else 0
+sys.exit(got != getattr(errno, expected, 0))' "$X/u/$1" "$X/u/$2" "${3:-0}"
+	}
+	mkdir -p $X/u/stage/tree
+	echo archive > $X/u/module
+	echo payload > $X/u/stage/tree/file
+	ln $X/u/module $X/u/link
+	ino=$(stat -c %i $X/u/module)
+	exchange module stage/tree && grep -qx payload $X/u/module/file &&
+		grep -qx archive $X/u/stage/tree && [ "$X/u/stage/tree" -ef "$X/u/link" ] &&
+		[ "$(stat -c %i $X/u/stage/tree)" = "$ino" ] &&
+		[ ! -e $X/w/.wh.module ] && [ ! -e $X/w/stage/.wh.tree ] \
+		&& ok "exchange file and non-empty folder across parents" \
+		|| bad "exchange file and non-empty folder across parents"
+	exchange module stage/tree && grep -qx archive $X/w/module &&
+		grep -qx payload $X/u/stage/tree/file && [ "$X/u/module" -ef "$X/u/link" ] \
+		&& ok "reverse exchange preserves the tree and hardlinks" \
+		|| bad "reverse exchange preserves the tree and hardlinks"
+	echo other > $X/u/other
+	exchange other module && grep -qx other $X/u/module &&
+		grep -qx archive $X/u/other && [ "$X/u/other" -ef "$X/u/link" ] \
+		&& ok "exchange files within one parent" || bad "exchange files within one parent"
+	exchange only module EXDEV && exchange module only EXDEV &&
+		[ ! -e $X/w/only ] && [ ! -e $X/w/.wh.only ] && grep -qx other $X/u/module \
+		&& ok "lower exchange fails without copy-up" \
+		|| bad "lower exchange fails without copy-up"
+	check "exchange rejects a merged folder" exchange merged module EXDEV
+	exchange stage/tree hidden EXDEV && grep -qx upper $X/u/hidden &&
+		grep -qx payload $X/u/stage/tree/file \
+		&& ok "exchange refuses a name hiding a lower folder" \
+		|| bad "exchange refuses a name hiding a lower folder"
+	$M -u $X/u; $M -u $X/l; $M -u $X/w
 
 	# A miscount here means a check was added/removed without updating
 	# TOTAL - fail loudly so the "N/TOTAL" numbering stays honest.

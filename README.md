@@ -112,6 +112,10 @@ One step order differs: a rename writes its marker after the rename instead
 of before, so a crash cannot hide the file halfway. Deletes keep `aufs`'s
 order, so a deleted file can never quietly come back.
 
+`renameat2` with `RENAME_EXCHANGE` can swap two names on the writable
+layer, including a file and a non-empty folder. If either entry comes
+from a lower layer or hides a lower name, the exchange fails with `EXDEV`.
+
 `aufs-ng` writes two things `aufs` does not, both hidden from the union. A
 file copied into the writable layer gets a `trusted.aufs_ng.origin` xattr
 naming the file it came from, which is what keeps its inode number the same

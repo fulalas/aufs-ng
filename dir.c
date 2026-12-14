@@ -859,6 +859,71 @@ static bool aufsng_has_lowers(struct inode *inode)
 	return ret;
 }
 
+/*
+ * Both names must live entirely on the rw branch.  In particular an
+ * upper file may hide a lower directory that would merge into a folder
+ * exchanged for it.  Check both names, not just the cached inode stacks.
+ * The caller holds dyn_lock across these checks and the exchange.
+ */
+static int aufsng_exchange(struct aufsng_fs *pfs, struct inode *olddir,
+			   struct dentry *old, struct inode *newdir,
+			   struct dentry *new)
+{
+	struct dentry *from = aufsng_upperdentry(olddir);
+	struct dentry *to = aufsng_upperdentry(newdir);
+	struct dentry *a = aufsng_upperdentry(d_inode(old));
+	struct dentry *b = aufsng_upperdentry(d_inode(new));
+	struct qstr src = QSTR_LEN(old->d_name.name, old->d_name.len);
+	struct qstr dst = QSTR_LEN(new->d_name.name, new->d_name.len);
+	struct renamedata rd = {
+		.mnt_idmap = mnt_idmap(aufsng_upper_mnt(pfs)),
+		.old_parent = from,
+		.new_parent = to,
+		.flags = RENAME_EXCHANGE,
+	};
+	bool marked_from = false, marked_to = false;
+	int err;
+
+	if (!from || !to || !a || !b || aufsng_has_lowers(d_inode(old)) ||
+	    aufsng_has_lowers(d_inode(new)))
+		return -EXDEV;
+	err = aufsng_lower_covers(olddir, &old->d_name);
+	if (!err)
+		err = aufsng_lower_covers(newdir, &new->d_name);
+	if (err)
+		return err < 0 ? err : -EXDEV;
+
+	if (from != to) {
+		marked_from = aufsng_mark_impure(pfs, b, from);
+		marked_to = aufsng_mark_impure(pfs, a, to);
+	}
+	err = start_renaming(&rd, 0, &src, &dst);
+	if (!err) {
+		/* The cached upper dentry may represent a hardlink sibling. */
+		if (d_inode(rd.old_dentry) != d_inode(a) ||
+		    d_inode(rd.new_dentry) != d_inode(b))
+			err = -ESTALE;
+		else
+			err = vfs_rename(&rd);
+		end_renaming(&rd);
+	}
+	if (err) {
+		if (marked_from)
+			aufsng_unmark_impure(pfs, from);
+		if (marked_to)
+			aufsng_unmark_impure(pfs, to);
+		return err;
+	}
+
+	/* Neither name was removed. VFS exchanges the union dentries. */
+	aufsng_copyattr(d_inode(old));
+	aufsng_copyattr(d_inode(new));
+	aufsng_dir_changed(olddir);
+	if (olddir != newdir)
+		aufsng_dir_changed(newdir);
+	return 0;
+}
+
 int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 	       struct dentry *old, struct inode *newdir,
 	       struct dentry *new, unsigned int flags)
@@ -886,6 +951,8 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 	int covered, covered_new;
 	int err;
 
+	if (flags == RENAME_EXCHANGE)
+		goto want_write;
 	if (flags & ~RENAME_NOREPLACE)
 		return -EINVAL;
 
@@ -911,6 +978,7 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 	if (err)
 		return err;
 
+want_write:
 	err = mnt_want_write(aufsng_upper_mnt(pfs));
 	if (err)
 		return err;
@@ -922,6 +990,11 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 	 * markers they decide, so no branch change can make them stale.
 	 */
 	percpu_down_read(&pfs->dyn_lock);
+
+	if (flags == RENAME_EXCHANGE) {
+		err = aufsng_exchange(pfs, olddir, old, newdir, new);
+		goto out;
+	}
 
 	/*
 	 * Re-derive the -EXDEV verdicts under dyn_lock: the entry checks
