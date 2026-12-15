@@ -140,7 +140,9 @@ Also, some `aufs` features are intentionally out of scope:
   later show the layer's version.
 - **Directory-rename metadata (`dirren`)** — renaming a folder that comes
   from a layer fails with `EXDEV`, so `mv` copies it instead: slower for
-  large folders.
+  large folders. Swapping two names with `renameat2(RENAME_EXCHANGE)`
+  works, except when one of them is such a folder: that also fails with
+  `EXDEV`.
 - **`shwh`** (flattening layers into one) — no built-in way to merge a
   stack of read-only layers into one clean image.
 - **RDU** (readdir speed-up helper) — no userspace listing accelerator;

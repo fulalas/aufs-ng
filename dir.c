@@ -231,16 +231,18 @@ static int aufsng_branch_rename(struct aufsng_fs *pfs,
 			     struct dentry *src_parent,
 			     const struct qstr *src,
 			     struct dentry *dst_parent,
-			     const struct qstr *dst)
+			     const struct qstr *dst, unsigned int flags)
 {
-	struct renamedata rd = {};
+	struct renamedata rd = {
+		.mnt_idmap = mnt_idmap(aufsng_upper_mnt(pfs)),
+		.old_parent = src_parent,
+		.new_parent = dst_parent,
+		.flags = flags,
+	};
 	struct qstr srcq = QSTR_LEN(src->name, src->len);
 	struct qstr dstq = QSTR_LEN(dst->name, dst->len);
 	int err;
 
-	rd.mnt_idmap = mnt_idmap(aufsng_upper_mnt(pfs));
-	rd.old_parent = src_parent;
-	rd.new_parent = dst_parent;
 	err = start_renaming(&rd, 0, &srcq, &dstq);
 	if (!err) {
 		err = vfs_rename(&rd);
@@ -291,7 +293,7 @@ static int aufsng_park_whiteout(struct aufsng_fs *pfs, struct dentry *upperdir,
 		return err;
 	aufsng_whtmp_name(tmpbuf, tmp);
 
-	err = aufsng_branch_rename(pfs, upperdir, &wh, upperdir, tmp);
+	err = aufsng_branch_rename(pfs, upperdir, &wh, upperdir, tmp, 0);
 	return err ? err : 1;
 }
 
@@ -313,7 +315,7 @@ static void aufsng_unpark_whiteout(struct aufsng_fs *pfs,
 
 	err = aufsng_wh_name(whbuf, name, &wh);
 	if (!err)
-		err = aufsng_branch_rename(pfs, upperdir, tmp, upperdir, &wh);
+		err = aufsng_branch_rename(pfs, upperdir, tmp, upperdir, &wh, 0);
 	/* Metadata-only, on an entry just parked; the temp stays hidden */
 	if (err)
 		pr_err("aufs (aufs-ng): failed to restore parked whiteout '%.*s' (%d)\n",
@@ -760,7 +762,7 @@ again:
 		 */
 		aufsng_whtmp_name(tmpbuf, &tmp);
 		err = aufsng_branch_rename(pfs, pupper, &dentry->d_name,
-					pupper, &tmp);
+					pupper, &tmp, 0);
 		if (!err) {
 			real_removed = true;
 			/*
@@ -843,7 +845,7 @@ static int aufsng_rename_undo(struct aufsng_fs *pfs, struct dentry *oldupperdir,
 		err = aufsng_remove_whiteout(pfs, oldupperdir, &old->d_name);
 	if (!err)
 		err = aufsng_branch_rename(pfs, newupperdir, &new->d_name,
-					oldupperdir, &old->d_name);
+					oldupperdir, &old->d_name, 0);
 	return err;
 }
 
@@ -857,6 +859,122 @@ static bool aufsng_has_lowers(struct inode *inode)
 	ret = oe && oe->numlower;
 	rcu_read_unlock();
 	return ret;
+}
+
+static bool aufsng_merged_dir(struct dentry *d)
+{
+	return d_is_dir(d) && aufsng_has_lowers(d_inode(d));
+}
+
+static int aufsng_relink_name(struct aufsng_fs *pfs, struct dentry *d,
+			      struct dentry *upper, struct dentry *upperdir)
+{
+	int err;
+
+	if (d_is_dir(d))
+		return 0;
+	aufsng_mark_impure(pfs, upper, upperdir);
+	err = aufsng_link_name(pfs, upper, upperdir, &d->d_name);
+	return err == -EEXIST ? 0 : err;
+}
+
+static int aufsng_branch_exchange(struct aufsng_fs *pfs,
+				  struct dentry *oldupperdir, struct dentry *old,
+				  struct dentry *newupperdir, struct dentry *new)
+{
+	return aufsng_branch_rename(pfs, oldupperdir, &old->d_name,
+				    newupperdir, &new->d_name, RENAME_EXCHANGE);
+}
+
+static int aufsng_rename_exchange(struct inode *olddir, struct dentry *old,
+				  struct inode *newdir, struct dentry *new)
+{
+	struct aufsng_fs *pfs = AUFSNG_FS(old->d_sb);
+	struct dentry *oldupperdir, *newupperdir, *oldupper, *newupper;
+	const struct cred *old_cred;
+	bool marked_old = false, marked_new = false;
+	int covered_old = 0, covered_new = 0;
+	int err, opqerr = 0;
+
+	if (aufsng_merged_dir(old) || aufsng_merged_dir(new))
+		return -EXDEV;
+
+	err = aufsng_copy_up(old);
+	if (!err)
+		err = aufsng_copy_up(new);
+	if (err)
+		return err;
+
+	err = mnt_want_write(aufsng_upper_mnt(pfs));
+	if (err)
+		return err;
+	old_cred = override_creds(pfs->creator_cred);
+	percpu_down_read(&pfs->dyn_lock);
+
+	err = -EXDEV;
+	if (aufsng_merged_dir(old) || aufsng_merged_dir(new))
+		goto out;
+
+	if (d_is_dir(new))
+		covered_old = aufsng_lower_covers(olddir, &old->d_name);
+	if (covered_old >= 0 && d_is_dir(old))
+		covered_new = aufsng_lower_covers(newdir, &new->d_name);
+	err = min3(covered_old, covered_new, 0);
+	if (err)
+		goto out;
+
+	oldupperdir = aufsng_upperdentry(olddir);
+	newupperdir = aufsng_upperdentry(newdir);
+	oldupper = aufsng_upperdentry(d_inode(old));
+	newupper = aufsng_upperdentry(d_inode(new));
+	if (!oldupperdir || !newupperdir || !oldupper || !newupper) {
+		err = -ESTALE;
+		goto out;
+	}
+
+	marked_new = aufsng_mark_impure(pfs, oldupper, newupperdir);
+	marked_old = aufsng_mark_impure(pfs, newupper, oldupperdir);
+
+	err = aufsng_branch_exchange(pfs, oldupperdir, old, newupperdir, new);
+	if (err == -ENOENT) {
+		marked_old = marked_new = false;
+		err = aufsng_relink_name(pfs, old, oldupper, oldupperdir);
+		if (!err)
+			err = aufsng_relink_name(pfs, new, newupper,
+						 newupperdir);
+		if (!err)
+			err = aufsng_branch_exchange(pfs, oldupperdir, old,
+						     newupperdir, new);
+	}
+	if (err)
+		goto out;
+
+	if (covered_new)
+		opqerr = aufsng_mark_diropq(pfs, oldupper);
+	if (!opqerr && covered_old)
+		opqerr = aufsng_mark_diropq(pfs, newupper);
+	if (opqerr) {
+		if (!aufsng_branch_exchange(pfs, oldupperdir, old,
+					    newupperdir, new)) {
+			err = opqerr;
+			goto out;
+		}
+		pr_err("aufs (aufs-ng): failed to mark exchanged dir opaque (%d), lower content may show through\n",
+		       opqerr);
+	}
+
+	aufsng_dir_changed(olddir);
+	if (newdir != olddir)
+		aufsng_dir_changed(newdir);
+out:
+	if (err && marked_new)
+		aufsng_unmark_impure(pfs, newupperdir);
+	if (err && marked_old)
+		aufsng_unmark_impure(pfs, oldupperdir);
+	percpu_up_read(&pfs->dyn_lock);
+	revert_creds(old_cred);
+	mnt_drop_write(aufsng_upper_mnt(pfs));
+	return err;
 }
 
 int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
@@ -886,6 +1004,8 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 	int covered, covered_new;
 	int err;
 
+	if (flags == RENAME_EXCHANGE)
+		return aufsng_rename_exchange(olddir, old, newdir, new);
 	if (flags & ~RENAME_NOREPLACE)
 		return -EINVAL;
 
@@ -893,13 +1013,13 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 	 * Renaming a still-merged directory would detach it from its
 	 * lower content; AUFS has no redirect either, so mv falls back.
 	 */
-	if (d_is_dir(old) && aufsng_has_lowers(d_inode(old)))
+	if (aufsng_merged_dir(old))
 		return -EXDEV;
 	if (replace_dir) {
 		err = aufsng_check_empty_dir(new);
 		if (err)
 			return err;
-		if (aufsng_has_lowers(d_inode(new)))
+		if (aufsng_merged_dir(new))
 			return -EXDEV;
 	}
 
@@ -931,9 +1051,7 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 	 * branch's subtree for good.
 	 */
 	err = -EXDEV;
-	if (d_is_dir(old) && aufsng_has_lowers(d_inode(old)))
-		goto out;
-	if (replace_dir && aufsng_has_lowers(d_inode(new)))
+	if (aufsng_merged_dir(old) || aufsng_merged_dir(new))
 		goto out;
 
 	covered = aufsng_lower_covers(olddir, &old->d_name);
@@ -999,9 +1117,10 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 					    new->d_name.len);
 
 		err = start_renaming(&rd, 0, &oldq, &newq);
-		if (err == -ENOENT && !d_is_dir(old)) {
-			err = aufsng_link_name(pfs, oldupper, oldupperdir,
-					       &old->d_name);
+		if (err == -ENOENT) {
+			marked = false;
+			err = aufsng_relink_name(pfs, old, oldupper,
+						 oldupperdir);
 			if (!err)
 				err = start_renaming(&rd, 0, &oldq, &newq);
 		}

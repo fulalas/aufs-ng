@@ -15,7 +15,7 @@ guest_main() {
 	$M tmpfs tmpfs /mnt
 	$M sysfs sysfs /sys
 
-	N=0; TOTAL=205; PASS=0; FAIL=0
+	N=0; TOTAL=212; PASS=0; FAIL=0
 	ok()  { N=$((N+1)); PASS=$((PASS+1))
 		printf '%d/%d - %s... \033[1;32mPASSED\033[0m\n' "$N" "$TOTAL" "$1"; }
 	bad() { N=$((N+1)); FAIL=$((FAIL+1))
@@ -1162,6 +1162,63 @@ while True:
 		|| bad "a detached branch shows its path again once a copy is there"
 	$M -u $SY/u2
 	for d in $SY/run/l $SY/run $SY/run2/l $SY/run2 $SY/w2; do $M -u $d; done
+
+	echo "=== 40. renameat2 RENAME_EXCHANGE ==="
+	X=/mnt/xchg
+	mkdir -p $X/w $X/l $X/u
+	$M tmpfs tmpfs $X/w; $M tmpfs tmpfs $X/l
+	mkdir -p $X/l/merged $X/w/merged $X/l/hidden
+	echo secret > $X/l/hidden/secret
+	echo upper > $X/w/hidden
+	echo la > $X/l/la; echo lb > $X/l/lb; echo lc > $X/l/lc
+	echo hl > $X/l/h1; ln $X/l/h1 $X/l/h2
+	mkdir $X/l/ca $X/l/cb; echo old > $X/l/ca/old; echo old > $X/l/cb/old
+	$M aufs aufs $X/u "br:$X/w=rw:$X/l=ro" || bad "precondition: exchange mount"
+	xchg() { python3 -c 'import ctypes,os,sys
+libc = ctypes.CDLL(None, use_errno=True)
+r = libc.renameat2(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 2)
+sys.exit(ctypes.get_errno() if r else 0)' "$X/u/$1" "$X/u/$2"; }
+	mkdir -p $X/u/stage/tree
+	echo payload > $X/u/stage/tree/file
+	echo archive > $X/u/module
+	ln $X/u/module $X/u/link
+	ino=$(stat -c %i $X/u/module)
+	xchg module stage/tree && grep -qx payload $X/u/module/file &&
+		grep -qx archive $X/u/stage/tree &&
+		[ $X/u/stage/tree -ef $X/u/link ] &&
+		[ "$(stat -c %i $X/u/stage/tree)" = "$ino" ] &&
+		[ ! -e $X/w/.wh.module ] && [ ! -e $X/w/stage/.wh.tree ] \
+		&& ok "exchange swaps a file and a non-empty folder in different folders" \
+		|| bad "exchange swaps a file and a non-empty folder in different folders"
+	xchg module stage/tree && grep -qx archive $X/u/module &&
+		grep -qx payload $X/u/stage/tree/file && [ $X/u/module -ef $X/u/link ] \
+		&& ok "a second exchange swaps them back" \
+		|| bad "a second exchange swaps them back"
+	xchg la lb && grep -qx lb $X/u/la && grep -qx la $X/u/lb &&
+		grep -qx la $X/l/la && grep -qx lb $X/l/lb \
+		&& ok "exchange of two lower files copies both up and swaps them" \
+		|| bad "exchange of two lower files copies both up and swaps them"
+	xchg merged lc; [ $? = 18 ] && [ ! -e $X/w/lc ] && [ -d $X/u/merged ] \
+		&& ok "exchange with a merged folder fails with EXDEV and copies nothing" \
+		|| bad "exchange with a merged folder fails with EXDEV and copies nothing"
+	mkdir $X/u/pkg; echo p > $X/u/pkg/p
+	xchg pkg hidden && grep -qx upper $X/u/pkg && [ -f $X/u/hidden/p ] &&
+		[ ! -e $X/u/hidden/secret ] && drop_caches &&
+		[ ! -e $X/u/hidden/secret ] && [ "$(ls $X/u/hidden)" = p ] \
+		&& ok "a folder swapped onto a name hiding a lower folder does not merge with it" \
+		|| bad "a folder swapped onto a name hiding a lower folder does not merge with it"
+	echo more >> $X/u/h1; echo other > $X/u/o
+	xchg h2 o && grep -qx other $X/u/h2 && [ "$(cat $X/u/o)" = "hl
+more" ] && [ $X/u/o -ef $X/u/h1 ] \
+		&& ok "exchange of a name whose hard-linked sibling was copied up" \
+		|| bad "exchange of a name whose hard-linked sibling was copied up"
+	rm -r $X/u/ca $X/u/cb; mkdir $X/u/ca $X/u/cb
+	echo A > $X/u/ca/m; echo B > $X/u/cb/m
+	xchg ca cb && grep -qx B $X/u/ca/m && grep -qx A $X/u/cb/m &&
+		[ ! -e $X/u/ca/old ] && [ ! -e $X/u/cb/old ] \
+		&& ok "exchange of two folders that each hide a lower folder" \
+		|| bad "exchange of two folders that each hide a lower folder"
+	$M -u $X/u; $M -u $X/l; $M -u $X/w
 
 	# A miscount here means a check was added/removed without updating
 	# TOTAL - fail loudly so the "N/TOTAL" numbering stays honest.
